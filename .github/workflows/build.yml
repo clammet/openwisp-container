@@ -1,0 +1,128 @@
+name: Build OpenWISP images
+
+on:
+  schedule:
+    - cron: '37 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build.yml
+      - scripts/**
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the release is already published
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish-openwisp
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      ROLES: nginx dashboard api websocket
+    steps:
+      - name: Find the latest stable docker-openwisp release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api repos/openwisp/docker-openwisp/releases/latest)
+          version=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<< "$release")
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Unexpected docker-openwisp release tag %s\n' "$version" >&2
+            exit 1
+          fi
+          commit=$(gh api "repos/openwisp/docker-openwisp/commits/$version" --jq .sha)
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          {
+            printf 'IMAGE=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}"
+            printf 'VERSION=%s\n' "$version"
+            printf 'UPSTREAM_COMMIT=%s\n' "$commit"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Check out the build scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether every image is already published
+        id: registry
+        if: github.event_name != 'push' && !inputs.force
+        run: |
+          read -ra roles <<< "$ROLES"
+          for role in "${roles[@]}"; do
+            digest=$(bash scripts/registry.sh "$IMAGE/$role:$VERSION" "$IMAGE/$role:latest")
+            [[ -n "$digest" ]] || exit 0
+          done
+          printf 'All four images already point to OpenWISP %s\n' "$VERSION"
+          printf 'up_to_date=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Build the ARM64 images
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/openwisp/docker-openwisp/tar.gz/$UPSTREAM_COMMIT" \
+            --output "$work/upstream.tar.gz"
+          sha256sum "$work/upstream.tar.gz"
+          tar -xzf "$work/upstream.tar.gz" --strip-components=1 -C "$work"
+
+          base="localhost/openwisp-container-base:$VERSION"
+          python3 scripts/prepare-source.py "$work" "$base"
+          docker build --pull --platform linux/arm64 --tag "$base" \
+            --file "$work/images/openwisp_base/Dockerfile" "$work/images"
+
+          read -ra roles <<< "$ROLES"
+          for role in "${roles[@]}"; do
+            docker build --platform linux/arm64 \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.url=https://github.com/openwisp/docker-openwisp/releases/tag/$VERSION" \
+              --tag "$IMAGE/$role:$VERSION" \
+              --file "$work/images/openwisp_$role/Dockerfile" "$work/images"
+          done
+
+      - name: Smoke test the images
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: bash scripts/smoke.sh
+
+      - name: Publish and verify the version and latest tags
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: |
+          read -ra roles <<< "$ROLES"
+          for role in "${roles[@]}"; do
+            docker push "$IMAGE/$role:$VERSION"
+          done
+          for role in "${roles[@]}"; do
+            docker tag "$IMAGE/$role:$VERSION" "$IMAGE/$role:latest"
+            docker push "$IMAGE/$role:latest"
+          done
+
+          printf '## OpenWISP %s (linux/arm64)\n\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          for role in "${roles[@]}"; do
+            digest=$(bash scripts/registry.sh "$IMAGE/$role:$VERSION" "$IMAGE/$role:latest")
+            [[ -n "$digest" ]]
+            # shellcheck disable=SC2016
+            printf -- '- `%s:%s` and `%s:latest` → `%s`\n' \
+              "$IMAGE/$role" "$VERSION" "$IMAGE/$role" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          done

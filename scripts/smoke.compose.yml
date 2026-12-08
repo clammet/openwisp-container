@@ -1,0 +1,72 @@
+x-openwisp-env: &openwisp-env
+  DASHBOARD_DOMAIN: dashboard.smoke.test
+  API_DOMAIN: api.smoke.test
+  SSL_CERT_MODE: SelfSigned
+  HOME_STACK_OPENWISP_COOKIE_DOMAIN: .smoke.test
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?}
+  DB_USER: openwisp
+  DB_PASS: ${SMOKE_DB_PASSWORD:?}
+  UWSGI_PROCESSES: "1"
+  UWSGI_THREADS: "2"
+  UWSGI_LISTEN: "100"
+  VPN_DOMAIN: ""
+  OPENWISP_GEOCODING_CHECK: "False"
+  USE_OPENWISP_RADIUS: "False"
+  USE_OPENWISP_MONITORING: "False"
+  USE_OPENWISP_TOPOLOGY: "False"
+  USE_OPENWISP_FIRMWARE: "False"
+  METRIC_COLLECTION: "False"
+  EMAIL_BACKEND: django.core.mail.backends.dummy.EmailBackend
+
+services:
+  postgres:
+    image: docker.io/imresamu/postgis:15-3.4-alpine
+    environment:
+      POSTGRES_DB: openwisp_db
+      POSTGRES_USER: openwisp
+      POSTGRES_PASSWORD: ${SMOKE_DB_PASSWORD:?}
+  redis:
+    image: docker.io/library/redis:7-alpine
+  dashboard:
+    image: ${IMAGE:?}/dashboard:${VERSION:?}
+    pull_policy: never
+    environment:
+      <<: *openwisp-env
+      HOME_STACK_OPENWISP_ADMIN_PASSWORD: ${HOME_STACK_OPENWISP_ADMIN_PASSWORD:?}
+    volumes:
+      - static:/opt/openwisp/static
+    depends_on: [postgres, redis]
+  api:
+    image: ${IMAGE:?}/api:${VERSION:?}
+    pull_policy: never
+    environment: *openwisp-env
+    depends_on: [dashboard]
+  websocket:
+    image: ${IMAGE:?}/websocket:${VERSION:?}
+    pull_policy: never
+    environment: *openwisp-env
+    depends_on: [dashboard]
+  celerybeat:
+    image: ${IMAGE:?}/dashboard:${VERSION:?}
+    pull_policy: never
+    environment:
+      <<: *openwisp-env
+      MODULE_NAME: celerybeat
+    tmpfs:
+      - /opt/openwisp/schedule:uid=1001,gid=0,mode=0750
+    depends_on: [dashboard]
+  nginx:
+    image: ${IMAGE:?}/nginx:${VERSION:?}
+    pull_policy: never
+    environment:
+      DASHBOARD_DOMAIN: dashboard.smoke.test
+      API_DOMAIN: api.smoke.test
+      SSL_CERT_MODE: SelfSigned
+    ports:
+      - "127.0.0.1::443"
+    volumes:
+      - static:/opt/openwisp/public/static:ro
+    depends_on: [dashboard, api, websocket]
+
+volumes:
+  static:

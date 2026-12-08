@@ -15,6 +15,9 @@ x-openwisp-env: &openwisp-env
   USE_OPENWISP_MONITORING: "False"
   USE_OPENWISP_TOPOLOGY: "False"
   USE_OPENWISP_FIRMWARE: "False"
+  USE_OPENWISP_CELERY_NETWORK: "True"
+  USE_OPENWISP_CELERY_MONITORING: "False"
+  USE_OPENWISP_CELERY_FIRMWARE: "False"
   METRIC_COLLECTION: "False"
   EMAIL_BACKEND: django.core.mail.backends.dummy.EmailBackend
 
